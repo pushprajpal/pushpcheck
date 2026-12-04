@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PushpCheck • AI &amp; Turnitin-Calibrated Writing Suite</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body { font-family: 'Inter', system-ui, -apple-system, sans-serif; background: #f5f7fa; }
+    .nav-item.active { background: #e8f5ee; color: #16803c; font-weight: 600; border-right: 3px solid #16a34a; }
+    .hl-high { background: #fee2e2; border-bottom: 2px solid #dc2626; padding: 1px 3px; border-radius: 3px; }
+    .hl-moderate { background: #fef3c7; border-bottom: 2px solid #d97706; padding: 1px 3px; border-radius: 3px; }
+    .hl-ai { background: #ffedd5; border-bottom: 2px solid #ea580c; padding: 1px 3px; border-radius: 3px; }
+    .hl-mixed { background: #fef9c3; border-bottom: 2px solid #ca8a04; padding: 1px 3px; border-radius: 3px; }
+  </style>
+</head>
+<body class="h-screen flex flex-col overflow-hidden text-slate-800">
+
+  <!-- Top Header -->
+  <header class="h-14 bg-white border-b border-slate-200 px-5 flex items-center justify-between shrink-0">
+    <div class="flex items-center gap-3">
+      <div class="w-8 h-8 rounded-lg bg-emerald-600 text-white font-bold flex items-center justify-center">P</div>
+      <div>
+        <span class="font-bold text-lg tracking-tight text-slate-900">Pushp<span class="text-emerald-600">Check</span></span>
+        <span class="ml-2 text-xs text-slate-400 hidden sm:inline">check.pushparajpal.in • Self-Calibrating Diagnostics</span>
+      </div>
+    </div>
+    <div class="flex items-center gap-3 text-xs">
+      <span id="calibrationBadge" class="px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium">
+        Engine: 6-Word Shingles • 0 Turnitin Reports Learned
+      </span>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <div class="flex flex-1 overflow-hidden">
+
+    <!-- QuillBot-style Left Sidebar Rail -->
+    <aside class="w-20 md:w-52 bg-white border-r border-slate-200 flex flex-col py-3 shrink-0 select-none">
+      <button onclick="switchTab('plagiarism')" id="tab-plagiarism" class="nav-item active flex items-center gap-3 px-4 py-3 text-sm text-slate-600 hover:bg-slate-50 transition">
+        <span class="text-lg">🔍</span>
+        <span class="hidden md:inline">Plagiarism Checker</span>
+      </button>
+      <button onclick="switchTab('ai')" id="tab-ai" class="nav-item flex items-center gap-3 px-4 py-3 text-sm text-slate-600 hover:bg-slate-50 transition">
+        <span class="text-lg">🤖</span>
+        <span class="hidden md:inline">AI Detector</span>
+      </button>
+      <button onclick="switchTab('paraphraser')" id="tab-paraphraser" class="nav-item flex items-center gap-3 px-4 py-3 text-sm text-slate-600 hover:bg-slate-50 transition">
+        <span class="text-lg">🔄</span>
+        <span class="hidden md:inline">Paraphraser</span>
+      </button>
+      <button onclick="switchTab('humanizer')" id="tab-humanizer" class="nav-item flex items-center gap-3 px-4 py-3 text-sm text-slate-600 hover:bg-slate-50 transition">
+        <span class="text-lg">✨</span>
+        <span class="hidden md:inline">AI Humanizer</span>
+      </button>
+      <div class="my-2 border-t border-slate-100"></div>
+      <button onclick="switchTab('trainer')" id="tab-trainer" class="nav-item flex items-center gap-3 px-4 py-3 text-sm text-slate-600 hover:bg-slate-50 transition">
+        <span class="text-lg">🧠</span>
+        <span class="hidden md:inline">Train Turnitin PDF</span>
+      </button>
+    </aside>
+
+    <!-- Center Editor & Output Area -->
+    <main class="flex-1 flex flex-col lg:flex-row overflow-hidden">
+
+      <!-- Left/Center Document Input Card -->
+      <section class="flex-1 flex flex-col bg-white m-3 rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <!-- Mode Bar -->
+        <div class="px-4 py-2.5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 bg-slate-50/60">
+          <div class="flex items-center gap-2">
+            <label class="cursor-pointer inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50">
+              <span>📄 Upload .docx</span>
+              <input type="file" id="docxUpload" accept=".docx" class="hidden" onchange="handleDocxUpload(event)" />
+            </label>
+            <span id="wordCounter" class="text-xs text-slate-400">0 words</span>
+          </div>
+
+          <!-- Paraphrase Mode Pills (visible when Paraphraser active) -->
+          <div id="paraphraseModes" class="hidden flex items-center gap-1 text-xs">
+            <span class="text-slate-400 mr-1">Mode:</span>
+            <button onclick="setMode('Standard')" class="mode-pill px-2.5 py-1 rounded-full bg-emerald-600 text-white font-medium">Standard</button>
+            <button onclick="setMode('Academic')" class="mode-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">Academic</button>
+            <button onclick="setMode('Fluency')" class="mode-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">Fluency</button>
+            <button onclick="setMode('Shorten')" class="mode-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">Shorten</button>
+          </div>
+
+          <!-- Plagiarism Toggles -->
+          <div id="plagiarismToggles" class="flex items-center gap-3 text-xs text-slate-600">
+            <label class="flex items-center gap-1 cursor-pointer">
+              <input type="checkbox" id="chkBib" checked class="accent-emerald-600" /> Exclude Bibliography
+            </label>
+            <label class="flex items-center gap-1 cursor-pointer">
+              <input type="checkbox" id="chkQuotes" class="accent-emerald-600" /> Exclude Quotes
+            </label>
+            <label class="flex items-center gap-1 cursor-pointer" title="Save manuscript fingerprints to private repository">
+              <input type="checkbox" id="chkIndex" class="accent-emerald-600" /> Save to Repo
+            </label>
+          </div>
+        </div>
+
+        <!-- Textarea -->
+        <textarea id="manuscriptText" oninput="updateWordCount()" placeholder="Paste your manuscript prose here or upload a .docx file above..."
+          class="flex-1 w-full p-5 text-sm leading-relaxed text-slate-800 resize-none focus:outline-none"></textarea>
+
+        <!-- Bottom Action Footer -->
+        <div class="px-4 py-3 border-t border-slate-100 bg-white flex items-center justify-between">
+          <button onclick="clearEditor()" class="text-xs text-slate-400 hover:text-slate-600">Clear text</button>
+          <button id="primaryActionBtn" onclick="runCurrentTool()"
+            class="px-5 py-2 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold shadow-sm transition">
+            Scan for Plagiarism
+          </button>
+        </div>
+      </section>
+
+      <!-- Right Diagnostics & Rewrite Output Drawer -->
+      <section class="w-full lg:w-[44%] flex flex-col bg-white m-3 lg:ml-0 rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between bg-slate-50/60">
+          <h2 id="panelTitle" class="text-sm font-semibold text-slate-800">Turnitin-Calibrated Similarity Report</h2>
+          <span id="statusSpinner" class="hidden text-xs text-emerald-600 font-medium animate-pulse">Analyzing...</span>
+        </div>
+
+        <div id="resultsContainer" class="flex-1 p-5 overflow-y-auto space-y-4 text-sm">
+          <div class="text-slate-400 text-center py-16">
+            Upload a manuscript or paste text and click the green action button to run diagnostics.
+          </div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <script>
+    let currentTab = 'plagiarism';
+    let currentRewriteMode = 'Standard';
+
+    async function loadConfigBadge() {
+      try {
+        const res = await fetch('/api/config');
+        const cfg = await res.json();
+        document.getElementById('calibrationBadge').textContent =
+          `Engine: ${cfg.shingle_size}-Word Shingles • ${cfg.trained_reports} Turnitin Reports Learned`;
+      } catch (e) {}
+    }
+
+    function updateWordCount() {
+      const txt = document.getElementById('manuscriptText').value.trim();
+      const count = txt ? txt.split(/\s+/).length : 0;
+      document.getElementById('wordCounter').textContent = `${count} words`;
+    }
+
+    function clearEditor() {
+      document.getElementById('manuscriptText').value = '';
+      updateWordCount();
+    }
+
+    function setMode(mode) {
+      currentRewriteMode = mode;
+      document.querySelectorAll('.mode-pill').forEach(btn => {
+        if (btn.textContent === mode) {
+          btn.className = 'mode-pill px-2.5 py-1 rounded-full bg-emerald-600 text-white font-medium';
+        } else {
+          btn.className = 'mode-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600';
+        }
+      });
+    }
+
+    function switchTab(tab) {
+      currentTab = tab;
+      document.querySelectorAll('.nav-item').forEach(el => el.classList.remove('active'));
+      document.getElementById(`tab-${tab}`).classList.add('active');
+
+      const btn = document.getElementById('primaryActionBtn');
+      const title = document.getElementById('panelTitle');
+      const paraModes = document.getElementById('paraphraseModes');
+      const plagToggles = document.getElementById('plagiarismToggles');
+
+      paraModes.classList.add('hidden');
+      plagToggles.classList.add('hidden');
+
+      if (tab === 'plagiarism') {
+        btn.textContent = 'Scan for Plagiarism';
+        title.textContent = 'Turnitin-Calibrated Similarity Report';
+        plagToggles.classList.remove('hidden');
+      } else if (tab === 'ai') {
+        btn.textContent = 'Detect AI Content';
+        title.textContent = 'AI Writing & Burstiness Diagnostics';
+      } else if (tab === 'paraphraser') {
+        btn.textContent = 'Paraphrase Text';
+        title.textContent = 'Paraphrased Output';
+        paraModes.classList.remove('hidden');
+      } else if (tab === 'humanizer') {
+        btn.textContent = 'Humanize & Verify AI %';
+        title.textContent = 'Humanized Output & AI Verification';
+      } else if (tab === 'trainer') {
+        btn.textContent = 'Upload Turnitin PDF Below';
+        title.textContent = 'Self-Learning Turnitin PDF Calibration';
+        renderTrainerUI();
+      }
+    }
+
+    async function handleDocxUpload(event) {
+      const file = event.target.files[0];
+      if (!file) return;
+      const formData = new FormData();
+      formData.append('file', file);
+      document.getElementById('statusSpinner').classList.remove('hidden');
+      try {
+        const res = await fetch('/api/extract-docx', { method: 'POST', body: formData });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Upload failed');
+        document.getElementById('manuscriptText').value = data.text;
+        updateWordCount();
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        document.getElementById('statusSpinner').classList.add('hidden');
+      }
+    }
+
+    async function runCurrentTool() {
+      if (currentTab === 'trainer') return;
+      const text = document.getElementById('manuscriptText').value.trim();
+      if (!text) return alert('Please paste text or upload a .docx file first.');
+
+      const spinner = document.getElementById('statusSpinner');
+      const container = document.getElementById('resultsContainer');
+      spinner.classList.remove('hidden');
+
+      try {
+        if (currentTab === 'plagiarism') {
+          const res = await fetch('/api/plagiarism', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              text,
+              exclude_bibliography: document.getElementById('chkBib').checked,
+              exclude_quotes: document.getElementById('chkQuotes').checked,
+              index_in_repository: document.getElementById('chkIndex').checked,
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.detail);
+          renderPlagiarismResults(data);
+        } else if (currentTab === 'ai') {
+          const res = await fetch('/api/ai-detect', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.detail);
+          renderAIResults(data);
+        } else if (currentTab === 'paraphraser' || currentTab === 'humanizer') {
+          const mode = currentTab === 'humanizer' ? 'Humanize' : currentRewriteMode;
+          const res = await fetch('/api/rewrite', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text, mode }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.detail);
+          renderRewriteResults(data);
+        }
+      } catch (err) {
+        container.innerHTML = `<div class="p-4 rounded-lg bg-red-50 text-red-700 text-xs">${err.message}</div>`;
+      } finally {
+        spinner.classList.add('hidden');
+      }
+    }
+
+    function renderPlagiarismResults(data) {
+      const container = document.getElementById('resultsContainer');
+      const highlightedHtml = data.sentences.map(s => {
+        if (s.status === 'high') return `<span class="hl-high" title="${s.reason} (${s.score}%)">${s.text}</span>`;
+        if (s.status === 'moderate') return `<span class="hl-moderate" title="${s.reason} (${s.score}%)">${s.text}</span>`;
+        return `<span>${s.text}</span>`;
+      }).join(' ');
+
+      const sourcesHtml = data.sources.length
+        ? data.sources.map(src => `
+            <div class="flex justify-between items-center p-2.5 rounded-lg bg-slate-50 border border-slate-100 text-xs">
+              <span class="font-medium text-slate-700 truncate pr-2">${src.source}</span>
+              <span class="font-bold text-red-600 shrink-0">${src.contribution_pct}%</span>
+            </div>`).join('')
+        : '<p class="text-xs text-slate-400">No external or repository source matches triggered.</p>';
+
+      container.innerHTML = `
+        <div class="grid grid-cols-3 gap-3">
+          <div class="p-3 rounded-xl bg-red-50 border border-red-100 text-center">
+            <div class="text-2xl font-bold text-red-600">${data.similarity_score}%</div>
+            <div class="text-[11px] text-red-800 font-medium">Similarity Index</div>
+          </div>
+          <div class="p-3 rounded-xl bg-slate-50 border border-slate-100 text-center">
+            <div class="text-2xl font-bold text-slate-800">${data.flagged_words}</div>
+            <div class="text-[11px] text-slate-500">Matched Words</div>
+          </div>
+          <div class="p-3 rounded-xl bg-emerald-50 border border-emerald-100 text-center">
+            <div class="text-2xl font-bold text-emerald-700">${data.engine_config.shingle_size}-gram</div>
+            <div class="text-[11px] text-emerald-800">Calibrated Span</div>
+          </div>
+        </div>
+        <div>
+          <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">Matched Sources Breakdown</h3>
+          <div class="space-y-1.5">${sourcesHtml}</div>
+        </div>
+        <div>
+          <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">Inline Diagnostic Highlights</h3>
+          <div class="p-4 rounded-xl border border-slate-200 bg-white leading-relaxed text-sm">${highlightedHtml}</div>
+        </div>
+      `;
+    }
+
+    function renderAIResults(data) {
+      const container = document.getElementById('resultsContainer');
+      const highlightedHtml = data.sentences.map(s => {
+        if (s.label === 'ai') return `<span class="hl-ai" title="${s.reason} (${s.ai_probability}%)">${s.text}</span>`;
+        if (s.label === 'mixed') return `<span class="hl-mixed" title="${s.reason} (${s.ai_probability}%)">${s.text}</span>`;
+        return `<span>${s.text}</span>`;
+      }).join(' ');
+
+      container.innerHTML = `
+        <div class="grid grid-cols-3 gap-3">
+          <div class="p-3 rounded-xl bg-orange-50 border border-orange-100 text-center">
+            <div class="text-2xl font-bold text-orange-600">${data.ai_score}%</div>
+            <div class="text-[11px] text-orange-800 font-medium">AI Probability</div>
+          </div>
+          <div class="p-3 rounded-xl bg-slate-50 border border-slate-100 text-center">
+            <div class="text-2xl font-bold text-slate-800">${data.burstiness}%</div>
+            <div class="text-[11px] text-slate-500">Burstiness</div>
+          </div>
+          <div class="p-3 rounded-xl bg-slate-50 border border-slate-100 text-center">
+            <div class="text-2xl font-bold text-slate-800">${data.perplexity_proxy}</div>
+            <div class="text-[11px] text-slate-500">Perplexity Index</div>
+          </div>
+        </div>
+        <div>
+          <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">Sentence-Level AI Heatmap</h3>
+          <div class="p-4 rounded-xl border border-slate-200 bg-white leading-relaxed text-sm">${highlightedHtml}</div>
+        </div>
+      `;
+    }
+
+    function renderRewriteResults(data) {
+      const container = document.getElementById('resultsContainer');
+      container.innerHTML = `
+        <div class="flex items-center justify-between p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs">
+          <span>Mode: <strong>${data.mode}</strong></span>
+          <span>AI Score: <strong>${data.before_ai_score}%</strong> → <strong class="text-emerald-700">${data.after_ai_score}%</strong></span>
+        </div>
+        <div class="p-4 rounded-xl border border-slate-200 bg-slate-50/50 leading-relaxed text-sm whitespace-pre-wrap" id="rewrittenBox">${data.rewritten_text}</div>
+        <div class="flex justify-end gap-2">
+          <button onclick="applyRewrittenText()" class="px-4 py-1.5 rounded-lg bg-slate-800 text-white text-xs font-medium hover:bg-slate-700">
+            Replace Editor Text
+          </button>
+        </div>
+      `;
+    }
+
+    function applyRewrittenText() {
+      const box = document.getElementById('rewrittenBox');
+      if (box) {
+        document.getElementById('manuscriptText').value = box.textContent;
+        updateWordCount();
+      }
+    }
+
+    function renderTrainerUI() {
+      const container = document.getElementById('resultsContainer');
+      container.innerHTML = `
+        <div class="p-4 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-3">
+          <p class="text-xs text-slate-700 leading-relaxed">
+            Upload an official <strong>Turnitin Similarity Report (.pdf)</strong>. PushpCheck will extract every highlighted span, diagnose why Turnitin flagged it, and auto-calibrate its shingle span &amp; thresholds.
+          </p>
+          <div class="flex flex-col gap-2">
+            <input type="number" id="turnitinTargetPct" placeholder="Optional: Turnitin % shown on report (e.g., 15)"
+              class="px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs" />
+            <input type="file" id="turnitinPdfInput" accept=".pdf" class="text-xs" />
+            <button onclick="uploadTurnitinPdf()" class="mt-1 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold">
+              Analyze &amp; Calibrate Engine
+            </button>
+          </div>
+        </div>
+        <div id="trainerOutput" class="space-y-3"></div>
+      `;
+    }
+
+    async function uploadTurnitinPdf() {
+      const fileInput = document.getElementById('turnitinPdfInput');
+      if (!fileInput.files.length) return alert('Select a Turnitin PDF report first.');
+      const formData = new FormData();
+      formData.append('file', fileInput.files[0]);
+      const targetVal = document.getElementById('turnitinTargetPct').value;
+      if (targetVal) formData.append('target_similarity', targetVal);
+
+      document.getElementById('statusSpinner').classList.remove('hidden');
+      try {
+        const res = await fetch('/api/train-turnitin', { method: 'POST', body: formData });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail);
+
+        loadConfigBadge();
+        const diagList = Object.entries(data.strategy_diagnosis)
+          .map(([k, v]) => `<li class="flex justify-between"><span>${k}</span><strong>${v} spans</strong></li>`)
+          .join('');
+
+        document.getElementById('trainerOutput').innerHTML = `
+          <div class="p-4 rounded-xl border border-slate-200 bg-white space-y-2 text-xs">
+            <div class="font-bold text-emerald-700">Calibration Complete!</div>
+            <div>Detected Turnitin Similarity: <strong>${data.detected_turnitin_similarity ?? 'N/A'}%</strong></div>
+            <div>Extracted Highlighted Spans: <strong>${data.extracted_highlights_count}</strong></div>
+            <div>Updated Engine Shingle Span: <strong>${data.updated_config.shingle_size}-Word Shingles</strong></div>
+            <ul class="pt-2 border-t border-slate-100 space-y-1 text-slate-600">${diagList}</ul>
+          </div>
+        `;
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        document.getElementById('statusSpinner').classList.add('hidden');
+      }
+    }
+
+    loadConfigBadge();
+  </script>
+</body>
+</html>

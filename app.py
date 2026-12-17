@@ -940,3 +940,73 @@ UI_HTML = """<!DOCTYPE html>
 @app.get("/", response_class=HTMLResponse)
 async def root():
     return HTMLResponse(content=UI_HTML)
+import os
+import json
+import fitz  # PyMuPDF for reading Turnitin PDF reports
+import httpx
+from fastapi import UploadFile, File
+
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
+PATTERN_DB = "turnitin_learned_patterns.json"
+
+def load_learned_patterns():
+    if os.path.exists(PATTERN_DB):
+        with open(PATTERN_DB, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {"banned_phrases": ["moreover", "furthermore", "despite these risks", "in conclusion"], "reports_analyzed": 0}
+
+@app.post("/api/report/learn-turnitin")
+async def learn_from_turnitin_pdf(file: UploadFile = File(...)):
+    pdf_bytes = await file.read()
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    full_text = "\n".join(page.get_text("text") for page in doc)
+    doc.close()
+
+    # Highlighted/AI patterns aur repeated academic openers extract karne ke liye LLM use karein
+    sys_prompt = (
+        "Analyze this Turnitin AI/Similarity report text. Return a JSON list of 10-15 exact recurring "
+        "academic phrases, transitions, or sentence-ending -ing patterns that appear heavily in the flagged prose. "
+        "Format: {\"phrases\": [\"...\", \"...\"]}"
+    )
+    analysis_raw = await call_llm(sys_prompt, full_text[:6000])
+
+    data = load_learned_patterns()
+    data["reports_analyzed"] += 1
+    try:
+        new_phrases = json.loads(analysis_raw).get("phrases", [])
+        merged = list(dict.fromkeys(data["banned_phrases"] + [p.lower().strip() for p in new_phrases if p.strip()]))
+        data["banned_phrases"] = merged[:80]  # Top 80 learned patterns
+    except Exception:
+        pass
+
+    with open(PATTERN_DB, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+    return {
+        "status": "Report learned successfully",
+        "reports_analyzed": data["reports_analyzed"],
+        "total_avoid_patterns": len(data["banned_phrases"]),
+    }
+
+# Optional: Claude API caller (agar ANTHROPIC_API_KEY set ho)
+async def call_claude(system_prompt: str, user_prompt: str, temperature: float = 0.85) -> str:
+    if not ANTHROPIC_API_KEY:
+        return ""
+    url = "https://api.anthropic.com/v1/messages"
+    headers = {
+        "x-api-key": ANTHROPIC_API_KEY,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+    }
+    payload = {
+        "model": "claude-3-5-sonnet-20241022",
+        "max_tokens": 2048,
+        "temperature": temperature,
+        "system": system_prompt,
+        "messages": [{"role": "user", "content": user_prompt}],
+    }
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        r = await client.post(url, headers=headers, json=payload)
+        if r.status_code == 200:
+            return r.json()["content"][0]["text"]
+    return ""

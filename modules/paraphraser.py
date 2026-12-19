@@ -163,42 +163,59 @@ def restore_tokens(text: str, placeholders: Dict[str, str]) -> str:
 async def call_free_llm(system_prompt: str, user_prompt: str, temperature: float) -> tuple[str, str]:
     errors = []
     async with httpx.AsyncClient(timeout=40.0) as client:
+        # 1. Gemini (multiple fallback models)
         if GEMINI_API_KEY:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-            payload = {
-                "systemInstruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"parts": [{"text": user_prompt}]}],
-                "generationConfig": {"temperature": temperature, "topP": 0.92},
-            }
-            try:
-                r = await client.post(url, json=payload)
-                if r.status_code == 200:
-                    return r.json()["candidates"][0]["content"]["parts"][0]["text"].strip(), "Gemini 2.5 Flash"
-                errors.append(f"Gemini {r.status_code}: {r.text[:150]}")
-            except Exception as e:
-                errors.append(f"Gemini err: {str(e)[:120]}")
+            gemini_models = [
+                "gemini-2.5-flash-lite",
+                "gemini-2.0-flash",
+                "gemini-1.5-flash",
+            ]
+            for g_model in gemini_models:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent?key={GEMINI_API_KEY}"
+                payload = {
+                    "systemInstruction": {"parts": [{"text": system_prompt}]},
+                    "contents": [{"parts": [{"text": user_prompt}]}],
+                    "generationConfig": {"temperature": temperature, "topP": 0.92},
+                }
+                try:
+                    r = await client.post(url, json=payload)
+                    if r.status_code == 200:
+                        text = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                        if text:
+                            return text, f"Gemini ({g_model})"
+                    errors.append(f"Gemini({g_model}) {r.status_code}")
+                except Exception as e:
+                    errors.append(f"Gemini({g_model}) err: {str(e)[:60]}")
         else:
             errors.append("GEMINI_API_KEY not loaded")
 
+        # 2. Groq (multiple fallback models)
         if GROQ_API_KEY:
-            url = "https://api.groq.com/openai/v1/chat/completions"
+            groq_models = [
+                "llama-3.1-8b-instant",
+                "llama3-8b-8192",
+                "mixtral-8x7b-32768",
+            ]
             headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
-            payload = {
-                "model": "llama-3.3-70b-versatile",
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                "temperature": temperature,
-                "top_p": 0.92,
-            }
-            try:
-                r = await client.post(url, headers=headers, json=payload)
-                if r.status_code == 200:
-                    return r.json()["choices"][0]["message"]["content"].strip(), "Groq Llama 3.3 70B"
-                errors.append(f"Groq {r.status_code}: {r.text[:150]}")
-            except Exception as e:
-                errors.append(f"Groq err: {str(e)[:120]}")
+            for m in groq_models:
+                payload = {
+                    "model": m,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "temperature": temperature,
+                    "top_p": 0.92,
+                }
+                try:
+                    r = await client.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload)
+                    if r.status_code == 200:
+                        text = r.json()["choices"][0]["message"]["content"].strip()
+                        if text:
+                            return text, f"Groq ({m})"
+                    errors.append(f"Groq({m}) {r.status_code}")
+                except Exception as e:
+                    errors.append(f"Groq({m}) err: {str(e)[:60]}")
         else:
             errors.append("GROQ_API_KEY not loaded")
 

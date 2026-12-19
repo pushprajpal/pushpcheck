@@ -19,6 +19,8 @@ from pydantic import BaseModel
 DB_PATH = os.getenv("PUSHPCHECK_DB_PATH", "pushpcheck_v3.db")
 
 app = FastAPI(title="PushpCheck • Citeloom AI & Turnitin Suite", version="3.2.0")
+from modules.paraphraser import router as paraphraser_router
+app.include_router(paraphraser_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],

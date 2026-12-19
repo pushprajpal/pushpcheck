@@ -1,3 +1,519 @@
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import sqlite3
+from collections import Counter
+from typing import Any, Dict, List, Optional
+
+import fitz  # PyMuPDF
+import httpx
+from docx import Document
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, StreamingResponse
+from pydantic import BaseModel
+
+DB_PATH = os.getenv("PUSHPCHECK_DB_PATH", "pushpcheck_v3.db")
+
+app = FastAPI(title="PushpCheck • Citeloom AI & Turnitin Suite", version="3.2.0")
+from modules.paraphraser import router as paraphraser_router
+app.include_router(paraphraser_router)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+AI_CLICHES = {
+    "delve", "delving", "tapestry", "testament", "pivotal", "crucial role",
+    "underscores", "moreover", "furthermore", "in conclusion", "comprehensive",
+    "nuanced", "multifaceted", "landscape", "realm", "foster", "intricate",
+    "ever-evolving", "notably", "it is worth noting", "paramount", "holistic",
+    "synergy", "leverage", "streamline", "cutting-edge", "groundbreaking",
+    "plays a vital role", "it is important to note", "shed light on",
+    "despite these risks", "ironically", "additionally"
+}
+
+STOPWORDS = {
+    "the", "and", "of", "to", "in", "a", "is", "that", "for", "it", "as",
+    "was", "with", "on", "by", "are", "be", "this", "or", "from", "at",
+    "an", "have", "not", "but", "which", "were", "their", "has", "also"
+}
+
+
+def init_db() -> None:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS calibration (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            shingle_size INTEGER NOT NULL DEFAULT 6,
+            paraphrase_threshold REAL NOT NULL DEFAULT 0.62,
+            ai_threshold REAL NOT NULL DEFAULT 0.55,
+            learned_exclusions TEXT NOT NULL DEFAULT '[]',
+            learned_patterns TEXT NOT NULL DEFAULT '[]',
+            trained_reports INTEGER NOT NULL DEFAULT 0,
+            last_target_score REAL DEFAULT NULL
+        )
+    """)
+    cur.execute("INSERT OR IGNORE INTO calibration (id) VALUES (1)")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS repo_sources (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            source_type TEXT NOT NULL,
+            raw_excerpt TEXT NOT NULL
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+init_db()
+
+
+def get_config() -> Dict[str, Any]:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT shingle_size, paraphrase_threshold, ai_threshold,
+               learned_exclusions, learned_patterns, trained_reports, last_target_score
+        FROM calibration WHERE id = 1
+    """)
+    row = cur.fetchone()
+    conn.close()
+    return {
+        "shingle_size": row[0],
+        "paraphrase_threshold": row[1],
+        "ai_threshold": row[2],
+        "learned_exclusions": json.loads(row[3]),
+        "learned_patterns": json.loads(row[4]),
+        "trained_reports": row[5],
+        "last_target_score": row[6],
+    }
+
+
+def save_config(cfg: Dict[str, Any]) -> None:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+        UPDATE calibration
+        SET shingle_size = ?, paraphrase_threshold = ?, ai_threshold = ?,
+            learned_exclusions = ?, learned_patterns = ?, trained_reports = ?, last_target_score = ?
+        WHERE id = 1
+    """, (
+        cfg["shingle_size"],
+        cfg["paraphrase_threshold"],
+        cfg["ai_threshold"],
+        json.dumps(cfg["learned_exclusions"][-250:]),
+        json.dumps(cfg["learned_patterns"][-250:]),
+        cfg["trained_reports"],
+        cfg["last_target_score"],
+    ))
+    conn.commit()
+    conn.close()
+
+
+def normalize_tokens(text: str) -> List[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def split_sentences(text: str) -> List[str]:
+    raw = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9“\"(\[])", text.strip())
+    return [s.strip() for s in raw if len(s.strip().split()) >= 4]
+
+
+def preprocess_text(text: str, exclude_bib: bool = True, exclude_quotes: bool = False) -> str:
+    cleaned = text
+    if exclude_bib:
+        cleaned = re.split(
+            r"\n\s*(?:references|bibliography|works cited|literature cited)\s*\n",
+            cleaned,
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )[0]
+    if exclude_quotes:
+        cleaned = re.sub(r'["“][^"”]{10,500}["”]', " ", cleaned)
+    return cleaned.strip()
+
+
+def winnow_fingerprints(tokens: List[str], k: int = 6, window: int = 4) -> set:
+    if len(tokens) < k:
+        return set()
+    hashes = []
+    for i in range(len(tokens) - k + 1):
+        shingle = " ".join(tokens[i:i + k]).encode("utf-8")
+        h = int(hashlib.blake2b(shingle, digest_size=8).hexdigest(), 16)
+        hashes.append((h, i))
+    if len(hashes) <= window:
+        return {h for h, _ in hashes}
+    selected = set()
+    for i in range(len(hashes) - window + 1):
+        selected.add(min(hashes[i:i + window], key=lambda x: x[0]))
+    return {h for h, _ in selected}
+
+
+def syntactic_skeleton(sentence: str) -> List[str]:
+    tokens = normalize_tokens(sentence)
+    return [t if t in STOPWORDS else f"W{min(len(t), 8)}" for t in tokens]
+
+
+def jaccard(a: set, b: set) -> float:
+    return (len(a & b) / len(a | b)) if (a and b) else 0.0
+
+
+async def fetch_openalex_sources(queries: List[str]) -> List[Dict[str, str]]:
+    candidates: List[Dict[str, str]] = []
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        for q in queries[:3]:
+            clean_q = re.sub(r"[^a-zA-Z0-9\s]", "", q)[:120].strip()
+            if len(clean_q.split()) < 4:
+                continue
+            try:
+                resp = await client.get(
+                    "https://api.openalex.org/works",
+                    params={"search": clean_q, "per-page": 3, "select": "title,abstract_inverted_index"},
+                )
+                if resp.status_code == 200:
+                    for item in resp.json().get("results", []):
+                        inv = item.get("abstract_inverted_index") or {}
+                        if not inv:
+                            continue
+                        pos_words = {p: w for w, positions in inv.items() for p in positions}
+                        abstract = " ".join(pos_words[i] for i in sorted(pos_words))
+                        if len(abstract.split()) >= 15:
+                            candidates.append({
+                                "title": item.get("title") or "OpenAlex Publication",
+                                "source_type": "Academic Publication",
+                                "text": abstract,
+                            })
+            except Exception:
+                continue
+    return candidates
+
+
+class ScanRequest(BaseModel):
+    text: str
+    exclude_bibliography: bool = True
+    exclude_quotes: bool = False
+    index_in_repository: bool = False
+    title: str = "Submitted Manuscript"
+
+
+class RewriteRequest(BaseModel):
+    text: str
+    mode: str = "Academic"
+
+
+class ExportDocxRequest(BaseModel):
+    text: str
+    filename: str = "PushpCheck_Manuscript.docx"
+
+
+@app.post("/api/extract-docx")
+async def api_extract_docx(file: UploadFile = File(...)):
+    if not file.filename.lower().endswith(".docx"):
+        raise HTTPException(status_code=400, detail="Please upload a valid .docx file.")
+    data = await file.read()
+    doc = Document(io.BytesIO(data))
+    paragraphs = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
+    text = "\n\n".join(paragraphs)
+    return {"filename": file.filename, "text": text, "word_count": len(text.split())}
+
+
+@app.post("/api/export-docx")
+async def api_export_docx(req: ExportDocxRequest):
+    doc = Document()
+    for para in req.text.split("\n\n"):
+        if para.strip():
+            doc.add_paragraph(para.strip())
+    buf = io.BytesIO()
+    doc.save(buf)
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f'attachment; filename="{req.filename}"'},
+    )
+
+
+@app.post("/api/plagiarism")
+async def api_plagiarism(req: ScanRequest):
+    if len(req.text.strip().split()) < 10:
+        raise HTTPException(status_code=400, detail="Enter at least 10 words to scan.")
+
+    cfg = get_config()
+    k = cfg["shingle_size"]
+    para_thresh = cfg["paraphrase_threshold"]
+    exclusions = set(cfg["learned_exclusions"])
+    learned_patterns = cfg["learned_patterns"]
+
+    processed = preprocess_text(req.text, exclude_bib=req.exclude_bibliography, exclude_quotes=req.exclude_quotes)
+    sentences = split_sentences(processed)
+    if not sentences:
+        return {"similarity_score": 0.0, "total_words": 0, "flagged_words": 0, "sentences": [], "sources": [], "engine_config": cfg}
+
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT title, source_type, raw_excerpt FROM repo_sources LIMIT 60")
+    corpus = [{"title": r[0], "source_type": r[1], "text": r[2]} for r in cur.fetchall()]
+    conn.close()
+
+    longest_sents = sorted(sentences, key=lambda s: len(s.split()), reverse=True)[:3]
+    corpus.extend(await fetch_openalex_sources(longest_sents))
+
+    corpus_indexed = [
+        {
+            "title": src["title"],
+            "source_type": src["source_type"],
+            "fp": winnow_fingerprints(normalize_tokens(src["text"]), k=k, window=3),
+            "sent_skeletons": [set(syntactic_skeleton(s)) for s in split_sentences(src["text"])],
+        }
+        for src in corpus
+    ]
+
+    sentence_results = []
+    source_hits: Counter = Counter()
+    flagged_words = 0
+    total_words = 0
+
+    for sent in sentences:
+        words = normalize_tokens(sent)
+        w_count = len(words)
+        total_words += w_count
+        sent_lower = sent.lower()
+
+        if any(ex in sent_lower for ex in exclusions):
+            sentence_results.append({"text": sent, "status": "clean", "score": 0.0, "reason": "Turnitin exclusion rule", "source": None})
+            continue
+
+        sent_fp = winnow_fingerprints(words, k=k, window=2)
+        sent_skel = set(syntactic_skeleton(sent))
+        best_score, best_reason, best_source = 0.0, "", None
+
+        for src in corpus_indexed:
+            fp_ov = jaccard(sent_fp, src["fp"]) * 2.2
+            skel_ov = max((jaccard(sent_skel, sk) for sk in src["sent_skeletons"]), default=0.0)
+            combined = min(1.0, max(fp_ov, skel_ov * 0.85))
+            if combined > best_score:
+                best_score = combined
+                best_source = f"{src['title']} ({src['source_type']})"
+                best_reason = f"Exact {k}-gram Winnowing match" if fp_ov >= 0.35 else "Syntactic patchwriting overlap"
+
+        for pat in learned_patterns:
+            pat_tokens = set(normalize_tokens(pat))
+            if len(pat_tokens) >= 4:
+                ov = len(set(words) & pat_tokens) / len(pat_tokens)
+                if ov >= para_thresh and ov > best_score:
+                    best_score = ov
+                    best_source = "Turnitin Calibrated Pattern Bank"
+                    best_reason = "Matches Turnitin-flagged phrase structure"
+
+        if best_score >= 0.45:
+            status = "high" if best_score >= 0.72 else "moderate"
+            flagged_words += int(w_count * min(1.0, best_score))
+            if best_source:
+                source_hits[best_source] += w_count
+            sentence_results.append({
+                "text": sent,
+                "status": status,
+                "score": round(best_score * 100, 1),
+                "reason": best_reason,
+                "source": best_source,
+            })
+        else:
+            sentence_results.append({"text": sent, "status": "clean", "score": 0.0, "reason": "Original phrasing", "source": None})
+
+    if req.index_in_repository and total_words >= 40:
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO repo_sources (title, source_type, raw_excerpt) VALUES (?, ?, ?)",
+            (req.title, "Private Manuscript Repo", processed[:12000]),
+        )
+        conn.commit()
+        conn.close()
+
+    sim_pct = round(min(100.0, (flagged_words / max(1, total_words)) * 100), 1)
+    top_sources = [
+        {"source": src, "matched_words": cnt, "contribution_pct": round((cnt / max(1, total_words)) * 100, 1)}
+        for src, cnt in source_hits.most_common(6)
+    ]
+    return {
+        "similarity_score": sim_pct,
+        "total_words": total_words,
+        "flagged_words": flagged_words,
+        "sentences": sentence_results,
+        "sources": top_sources,
+        "engine_config": cfg,
+    }
+
+
+def analyze_ai_sliding_window(text: str) -> Dict[str, Any]:
+    cfg = get_config()
+    sentences = split_sentences(text)
+    if not sentences:
+        return {"ai_score": 0.0, "burstiness": 50.0, "entropy_index": 50.0, "sentences": []}
+
+    lengths = [len(normalize_tokens(s)) for s in sentences]
+    mean_len = sum(lengths) / len(lengths)
+    std_dev = math.sqrt(sum((l - mean_len) ** 2 for l in lengths) / len(lengths))
+    burstiness_ratio = min(1.0, (std_dev / max(1.0, mean_len)) * 1.45)
+
+    all_tokens = normalize_tokens(text)
+    freq = Counter(all_tokens)
+    total_tok = max(1, len(all_tokens))
+    shannon_entropy = -sum((c / total_tok) * math.log2(c / total_tok) for c in freq.values())
+    normalized_entropy = min(100.0, max(10.0, (shannon_entropy / 10.5) * 100))
+
+    sentence_scores = []
+    ai_weighted_words = 0
+    total_words = 0
+
+    for idx, (sent, w_len) in enumerate(zip(sentences, lengths)):
+        total_words += w_len
+        lower = sent.lower()
+        tokens = normalize_tokens(sent)
+
+        win_slice = lengths[max(0, idx - 1):min(len(lengths), idx + 2)]
+        win_mean = sum(win_slice) / len(win_slice)
+        win_std = math.sqrt(sum((x - win_mean) ** 2 for x in win_slice) / len(win_slice))
+        local_burstiness = min(1.0, (win_std / max(1.0, win_mean)) * 1.4)
+
+        cliche_hits = sum(1 for c in AI_CLICHES if c in lower)
+        cliche_sig = min(1.0, cliche_hits * 0.36)
+        uniformity_sig = max(0.0, 1.0 - abs(w_len - 21) / 16.0) * (1.0 - local_burstiness * 0.65)
+        func_ratio = sum(1 for t in tokens if t in STOPWORDS) / max(1, len(tokens))
+        predictability_sig = 0.74 if 0.38 <= func_ratio <= 0.52 else 0.30
+
+        prob = min(0.99, max(0.03, 0.36 * uniformity_sig + 0.34 * predictability_sig + 0.30 * cliche_sig))
+
+        if prob >= cfg["ai_threshold"]:
+            label = "ai"
+            ai_weighted_words += w_len
+            reason = "LLM transitional cliché & low window burstiness" if cliche_hits else "Uniform sliding-window cadence & low entropy"
+        elif prob >= 0.42:
+            label = "mixed"
+            ai_weighted_words += int(w_len * 0.5)
+            reason = "Moderate LLM syntactic regularity"
+        else:
+            label = "human"
+            reason = "High burstiness & natural lexical entropy"
+
+        sentence_scores.append({
+            "text": sent,
+            "ai_probability": round(prob * 100, 1),
+            "label": label,
+            "reason": reason,
+        })
+
+    overall_ai = round(min(100.0, (ai_weighted_words / max(1, total_words)) * 100), 1)
+    return {
+        "ai_score": overall_ai,
+        "burstiness": round(burstiness_ratio * 100, 1),
+        "entropy_index": round(normalized_entropy, 1),
+        "sentences": sentence_scores,
+    }
+
+
+@app.post("/api/ai-detect")
+async def api_ai_detect(req: ScanRequest):
+    if len(req.text.strip().split()) < 10:
+        raise HTTPException(status_code=400, detail="Enter at least 10 words for AI detection.")
+    return analyze_ai_sliding_window(req.text)
+
+
+@app.post("/api/train-turnitin")
+async def api_train_turnitin(
+    file: UploadFile = File(...),
+    target_similarity: Optional[float] = Form(None),
+):
+    if not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Please upload a Turnitin similarity report (.pdf).")
+    pdf_bytes = await file.read()
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    full_pages = []
+    highlighted_spans: List[str] = []
+
+    for page in doc:
+        full_pages.append(page.get_text("text"))
+        for annot in page.annots() or []:
+            if annot.type[0] == 8:
+                span_txt = page.get_textbox(annot.rect).strip()
+                if len(span_txt.split()) >= 4:
+                    highlighted_spans.append(span_txt)
+        for d in page.get_drawings():
+            fill = d.get("fill")
+            rect = d.get("rect")
+            if fill and rect and rect.height < 40 and rect.width > 35 and sum(fill) < 2.85:
+                span_txt = page.get_textbox(rect).strip()
+                if len(span_txt.split()) >= 4 and "similarity index" not in span_txt.lower():
+                    highlighted_spans.append(span_txt)
+
+    doc.close()
+    combined = "\n".join(full_pages)
+    detected_pct = target_similarity
+    if detected_pct is None:
+        m = re.search(r"(\d{1,3})\s*%\s*(?:similarity\s*index|overall\s*similarity)", combined, re.IGNORECASE)
+        if not m:
+            m = re.search(r"similarity\s*index\s*[:\-]?\s*(\d{1,3})\s*%", combined, re.IGNORECASE)
+        if m:
+            detected_pct = float(m.group(1))
+
+    unique_hl, seen = [], set()
+    for h in highlighted_spans:
+        norm = " ".join(normalize_tokens(h))
+        if norm and norm not in seen and len(norm.split()) >= 4:
+            seen.add(norm)
+            unique_hl.append(h)
+
+    cfg = get_config()
+    cfg["learned_patterns"].extend(unique_hl[:60])
+    cfg["trained_reports"] += 1
+
+    reasons = Counter()
+    for h in unique_hl:
+        wc = len(normalize_tokens(h))
+        if wc >= 8:
+            reasons["Verbatim 8+ word phrase overlap"] += 1
+        elif any(sw in h.lower() for sw in ("et al.", "table", "figure", "methodology")):
+            reasons["Academic methodology / citation phrasing"] += 1
+        else:
+            reasons["Short 4–7 word shingle / patchwriting"] += 1
+
+    if detected_pct is not None:
+        cfg["last_target_score"] = detected_pct
+        if detected_pct <= 12.0:
+            cfg["shingle_size"] = min(8, cfg["shingle_size"] + 1)
+            cfg["paraphrase_threshold"] = min(0.78, round(cfg["paraphrase_threshold"] + 0.04, 2))
+        elif detected_pct >= 25.0:
+            cfg["shingle_size"] = max(5, cfg["shingle_size"] - 1)
+            cfg["paraphrase_threshold"] = max(0.52, round(cfg["paraphrase_threshold"] - 0.04, 2))
+
+    save_config(cfg)
+    return {
+        "detected_turnitin_similarity": detected_pct,
+        "extracted_highlights_count": len(unique_hl),
+        "strategy_diagnosis": dict(reasons),
+        "updated_config": cfg,
+    }
+
+
+@app.get("/api/config")
+async def api_config():
+    cfg = get_config()
+    cfg["gemini_ready"] = bool(os.getenv("GEMINI_API_KEY"))
+    cfg["groq_ready"] = bool(os.getenv("GROQ_API_KEY"))
+    return cfg
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "version": "3.2.0"}
 UI_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>

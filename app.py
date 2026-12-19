@@ -18,7 +18,7 @@ from pydantic import BaseModel
 
 DB_PATH = os.getenv("PUSHPCHECK_DB_PATH", "pushpcheck_v3.db")
 
-app = FastAPI(title="PushpCheck • QuillBot-Style AI & Turnitin Suite", version="3.1.0")
+app = FastAPI(title="PushpCheck • Citeloom AI & Turnitin Suite", version="3.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -32,7 +32,8 @@ AI_CLICHES = {
     "nuanced", "multifaceted", "landscape", "realm", "foster", "intricate",
     "ever-evolving", "notably", "it is worth noting", "paramount", "holistic",
     "synergy", "leverage", "streamline", "cutting-edge", "groundbreaking",
-    "plays a vital role", "it is important to note", "shed light on"
+    "plays a vital role", "it is important to note", "shed light on",
+    "despite these risks", "ironically", "additionally"
 }
 
 STOPWORDS = {
@@ -429,14 +430,18 @@ def build_rewrite_prompt(text: str, mode: str) -> str:
     if mode == "Humanize":
         return (
             "Rewrite the following academic/technical text so it reads like authentic human scholarship "
-            "while preserving 100% of its factual claims, numbers, and in-text citations (e.g., [1], (Smith, 2024)). "
-            "Break uniform LLM sentence cadence by alternating crisp 8-word sentences with richer 24-word analytical sentences. "
-            "Remove all AI clichés (delve, tapestry, pivotal, moreover, furthermore, underscores, comprehensive). "
+            "while preserving 100% of its factual claims, numbers, units, and in-text citations (e.g., [1], (Smith, 2024)).\n"
+            "STRICT PATTERN-BREAKING RULES:\n"
+            "1. Break uniform sentence cadence: mix short, direct sentences (6–11 words) with longer detailed ones (24–32 words).\n"
+            "2. Do NOT use trailing participial -ing clauses (avoid ', flagging...', ', enabling...', ', triggering...', ', allowing...'). Start a new short sentence instead.\n"
+            "3. Remove all AI clichés: delve, tapestry, pivotal, moreover, furthermore, additionally, underscores, comprehensive, despite these risks, ironically.\n"
+            "4. Never preserve the original sentence order if restructuring makes it read more naturally.\n"
+            "5. Ensure every sentence is grammatically complete with zero typos.\n"
             "Return ONLY the rewritten text.\n\n"
             f"TEXT:\n{text}"
         )
     return (
-        f"Paraphrase the following text in '{mode}' style. Keep all citations, data, and technical terms intact "
+        f"Paraphrase the following text in '{mode}' style. Keep all citations, data, numbers, and technical terms intact "
         "while restructuring clause order to eliminate verbatim n-gram overlap. Return ONLY the paraphrased text.\n\n"
         f"TEXT:\n{text}"
     )
@@ -463,7 +468,6 @@ def rule_based_fallback(text: str, mode: str) -> str:
     out = text
     for k, v in replacements.items():
         out = re.sub(rf"\b{re.escape(k)}\b", v, out, flags=re.IGNORECASE)
-    out = re.sub(r",\s+which\s+", ". This ", out)
     if mode == "Shorten":
         sents = re.split(r"(?<=[.!?])\s+", out)
         out = " ".join(s for i, s in enumerate(sents) if i % 3 != 2 or len(sents) <= 2)
@@ -473,18 +477,22 @@ def rule_based_fallback(text: str, mode: str) -> str:
 async def cloud_free_tier_rewrite(text: str, mode: str) -> tuple[str, str]:
     """Tries Google Gemini Free Tier first, then fails over automatically to Groq Free Tier."""
     prompt = build_rewrite_prompt(text, mode)
-    gemini_key = os.getenv("GEMINI_API_KEY")
-    groq_key = os.getenv("GROQ_API_KEY")
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    temp = 0.85 if mode == "Humanize" else 0.65
 
-    async with httpx.AsyncClient(timeout=25.0) as client:
-        # 1. Primary: Google Gemini Free Tier (gemini-3.8-flash -> gemini-4-hydrogen)
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        # 1. Primary: Google Gemini Free Tier
         if gemini_key:
-            for g_model in ("gemini-3.8-flash", "gemini-4-hydrogen"):
+            for g_model in ("gemini-2.5-flash", "gemini-2.0-flash"):
                 try:
                     resp = await client.post(
                         f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent",
                         params={"key": gemini_key},
-                        json={"contents": [{"parts": [{"text": prompt}]}]},
+                        json={
+                            "contents": [{"parts": [{"text": prompt}]}],
+                            "generationConfig": {"temperature": temp, "topP": 0.92},
+                        },
                     )
                     if resp.status_code == 200:
                         data = resp.json()
@@ -494,9 +502,9 @@ async def cloud_free_tier_rewrite(text: str, mode: str) -> tuple[str, str]:
                 except Exception:
                     continue
 
-        # 2. Automatic Failover: Groq Free Tier (openai/gpt-oss-120b -> openai/gpt-oss-20b)
+        # 2. Automatic Failover: Groq Free Tier
         if groq_key:
-            for groq_model in ("openai/gpt-oss-120b", "openai/gpt-oss-20b"):
+            for groq_model in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
                 try:
                     resp = await client.post(
                         "https://api.groq.com/openai/v1/chat/completions",
@@ -504,7 +512,8 @@ async def cloud_free_tier_rewrite(text: str, mode: str) -> tuple[str, str]:
                         json={
                             "model": groq_model,
                             "messages": [{"role": "user", "content": prompt}],
-                            "temperature": 0.7,
+                            "temperature": temp,
+                            "top_p": 0.92,
                         },
                     )
                     if resp.status_code == 200:
@@ -567,6 +576,7 @@ async def api_train_turnitin(
                 if len(span_txt.split()) >= 4 and "similarity index" not in span_txt.lower():
                     highlighted_spans.append(span_txt)
 
+    doc.close()
     combined = "\n".join(full_pages)
     detected_pct = target_similarity
     if detected_pct is None:
@@ -623,12 +633,17 @@ async def api_config():
     return cfg
 
 
+@app.get("/health")
+async def health():
+    return {"status": "ok", "version": "3.2.0"}
+
+
 UI_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PushpCheck • QuillBot-Style AI & Turnitin Diagnostics Suite</title>
+  <title>PushpCheck • Citeloom AI & Turnitin Diagnostics Suite</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <style>
     body { font-family: 'Inter', system-ui, -apple-system, sans-serif; background: #f4f6f9; }
@@ -646,12 +661,12 @@ UI_HTML = """<!DOCTYPE html>
       <div class="w-8 h-8 rounded-lg bg-emerald-600 text-white font-bold flex items-center justify-center shadow-sm">P</div>
       <div>
         <span class="font-bold text-lg tracking-tight text-slate-900">Pushp<span class="text-emerald-600">Check</span></span>
-        <span class="ml-2 text-xs text-slate-400 hidden sm:inline">check.pushparajpal.in • v3.1 Free-Tier Cloud Engine</span>
+        <span class="ml-2 text-xs text-slate-400 hidden sm:inline">check.pushparajpal.in • v3.2 Free-Tier Cloud Engine</span>
       </div>
     </div>
     <div class="flex items-center gap-2 text-xs">
       <span id="engineBadge" class="px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium">
-        Winnowing 6-gram • Cloud API Failover Ready
+        Loading engine status...
       </span>
     </div>
   </header>
@@ -691,10 +706,10 @@ UI_HTML = """<!DOCTYPE html>
           </div>
 
           <div id="modeBar" class="hidden flex items-center gap-1 text-xs">
-            <button onclick="selectMode('Standard')" class="m-pill px-2.5 py-1 rounded-full bg-emerald-600 text-white font-medium">Standard</button>
-            <button onclick="selectMode('Academic')" class="m-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">Academic</button>
-            <button onclick="selectMode('Fluency')" class="m-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">Fluency</button>
-            <button onclick="selectMode('Shorten')" class="m-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">Shorten</button>
+            <button onclick="selectMode('Standard', this)" class="m-pill px-2.5 py-1 rounded-full bg-emerald-600 text-white font-medium">Standard</button>
+            <button onclick="selectMode('Academic', this)" class="m-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">Academic</button>
+            <button onclick="selectMode('Fluency', this)" class="m-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">Fluency</button>
+            <button onclick="selectMode('Shorten', this)" class="m-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">Shorten</button>
           </div>
 
           <div id="plagFilters" class="flex items-center gap-3 text-xs text-slate-600">
@@ -735,74 +750,98 @@ UI_HTML = """<!DOCTYPE html>
     let activeTool = 'plagiarism';
     let rewriteMode = 'Standard';
 
+    function escapeHtml(str) {
+      return String(str || '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+    }
+
     async function syncBadge() {
       try {
         const res = await fetch('/api/config');
         const cfg = await res.json();
         const apis = [cfg.gemini_ready ? 'Gemini' : null, cfg.groq_ready ? 'Groq' : null].filter(Boolean).join('+') || 'Rule Fallback';
         document.getElementById('engineBadge').textContent =
-          `Winnowing ${cfg.shingle_size}-gram • API: ${apis} • ${cfg.trained_reports} Turnitin Reports`;
-      } catch (e) {}
+          `Winnowing ${cfg.shingle_size}-gram • ${apis} • Trained: ${cfg.trained_reports} PDF`;
+      } catch (e) {
+        document.getElementById('engineBadge').textContent = 'Engine Ready';
+      }
     }
+    syncBadge();
 
     function refreshCount() {
-      const val = document.getElementById('editorBox').value.trim();
-      document.getElementById('wordCount').textContent = `${val ? val.split(/\s+/).length : 0} words`;
+      const txt = document.getElementById('editorBox').value.trim();
+      const count = txt ? txt.split(/\\s+/).length : 0;
+      document.getElementById('wordCount').textContent = `${count} words`;
     }
 
-    function selectMode(m) {
-      rewriteMode = m;
+    function selectMode(mode, el) {
+      rewriteMode = mode;
       document.querySelectorAll('.m-pill').forEach(b => {
-        b.className = b.textContent === m
-          ? 'm-pill px-2.5 py-1 rounded-full bg-emerald-600 text-white font-medium'
-          : 'm-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600';
+        b.className = 'm-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600';
       });
+      el.className = 'm-pill px-2.5 py-1 rounded-full bg-emerald-600 text-white font-medium';
     }
 
     function switchTool(tool) {
       activeTool = tool;
       document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
-      document.getElementById(`nav-${tool}`).classList.add('active');
-      const btn = document.getElementById('runBtn');
+      document.getElementById('nav-' + tool).classList.add('active');
+
+      const modeBar = document.getElementById('modeBar');
+      const plagFilters = document.getElementById('plagFilters');
+      const runBtn = document.getElementById('runBtn');
       const title = document.getElementById('rightTitle');
-      document.getElementById('modeBar').classList.add('hidden');
-      document.getElementById('plagFilters').classList.add('hidden');
+      const out = document.getElementById('outputPane');
+
+      modeBar.classList.toggle('hidden', tool !== 'paraphraser');
+      plagFilters.classList.toggle('hidden', tool !== 'plagiarism');
 
       if (tool === 'plagiarism') {
-        btn.textContent = 'Scan for Plagiarism';
         title.textContent = 'Turnitin-Calibrated Similarity Report';
-        document.getElementById('plagFilters').classList.remove('hidden');
+        runBtn.textContent = 'Scan for Plagiarism';
+        runBtn.classList.remove('hidden');
       } else if (tool === 'ai') {
-        btn.textContent = 'Detect AI Content';
-        title.textContent = 'Sliding-Window Burstiness & AI Heatmap';
+        title.textContent = 'Sliding-Window AI Detection Report';
+        runBtn.textContent = 'Detect AI Content';
+        runBtn.classList.remove('hidden');
       } else if (tool === 'paraphraser') {
-        btn.textContent = 'Paraphrase Manuscript';
         title.textContent = 'Paraphrased Output';
-        document.getElementById('modeBar').classList.remove('hidden');
+        runBtn.textContent = 'Paraphrase Text';
+        runBtn.classList.remove('hidden');
       } else if (tool === 'humanizer') {
-        btn.textContent = 'Humanize & Verify AI %';
-        title.textContent = 'Humanized Prose & AI Cadence Check';
+        title.textContent = 'High-Burstiness Humanized Prose';
+        runBtn.textContent = 'Humanize Text';
+        runBtn.classList.remove('hidden');
       } else if (tool === 'trainer') {
-        btn.textContent = 'Use PDF Upload Panel →';
-        title.textContent = 'Self-Learning Turnitin PDF Calibrator';
-        showTrainerPanel();
+        title.textContent = 'Train Engine with Turnitin PDF Report';
+        runBtn.classList.add('hidden');
+        out.innerHTML = `
+          <div class="space-y-4">
+            <p class="text-xs text-slate-600 leading-relaxed">
+              Upload any Turnitin Similarity PDF report. PushpCheck extracts highlighted phrase patterns and calibrates its shingle size and threshold automatically.
+            </p>
+            <input type="file" id="pdfInput" accept=".pdf" class="block w-full text-xs text-slate-600 file:mr-3 file:py-2 file:px-4 file:rounded-lg file:border-0 file:bg-emerald-50 file:text-emerald-700 hover:file:bg-emerald-100" />
+            <input type="number" id="targetPct" step="0.1" placeholder="Optional: Turnitin % (auto-detected if blank)" class="w-full border border-slate-200 rounded-lg px-3 py-2 text-xs" />
+            <button onclick="uploadTurnitinPdf()" class="px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold">
+              Upload & Train Engine
+            </button>
+            <div id="trainStatus" class="text-xs"></div>
+          </div>`;
       }
     }
 
-    async function uploadDocx(e) {
-      const file = e.target.files[0];
+    async function uploadDocx(event) {
+      const file = event.target.files[0];
       if (!file) return;
       const fd = new FormData();
       fd.append('file', file);
-      document.getElementById('loader').classList.remove('hidden');
-      try {
-        const res = await fetch('/api/extract-docx', { method: 'POST', body: fd });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail);
+      const res = await fetch('/api/extract-docx', { method: 'POST', body: fd });
+      const data = await res.json();
+      if (res.ok) {
         document.getElementById('editorBox').value = data.text;
         refreshCount();
-      } catch (err) { alert(err.message); }
-      finally { document.getElementById('loader').classList.add('hidden'); }
+      } else {
+        alert(data.detail || 'Failed to read .docx');
+      }
     }
 
     async function downloadDocx() {
@@ -811,21 +850,41 @@ UI_HTML = """<!DOCTYPE html>
       const res = await fetch('/api/export-docx', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text }),
+        body: JSON.stringify({ text, filename: 'PushpCheck_Output.docx' }),
       });
       const blob = await res.blob();
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = 'PushpCheck_Manuscript.docx';
+      a.download = 'PushpCheck_Output.docx';
       a.click();
     }
 
+    async function uploadTurnitinPdf() {
+      const fileEl = document.getElementById('pdfInput');
+      const status = document.getElementById('trainStatus');
+      if (!fileEl.files[0]) return alert('Please select a Turnitin PDF report.');
+      const fd = new FormData();
+      fd.append('file', fileEl.files[0]);
+      const tVal = document.getElementById('targetPct').value;
+      if (tVal) fd.append('target_similarity', tVal);
+
+      status.textContent = 'Analyzing Turnitin PDF highlights...';
+      const res = await fetch('/api/train-turnitin', { method: 'POST', body: fd });
+      const data = await res.json();
+      if (res.ok) {
+        status.innerHTML = `<pre class="bg-slate-50 border border-slate-200 p-3 rounded-lg overflow-x-auto text-[11px]">${escapeHtml(JSON.stringify(data, null, 2))}</pre>`;
+        syncBadge();
+      } else {
+        status.innerHTML = `<span class="text-rose-600">${escapeHtml(data.detail || 'Upload failed')}</span>`;
+      }
+    }
+
     async function executeTool() {
-      if (activeTool === 'trainer') return;
       const text = document.getElementById('editorBox').value.trim();
-      if (!text) return alert('Paste text or upload a .docx file first.');
+      if (!text) return alert('Please enter or upload text first.');
+
       const loader = document.getElementById('loader');
-      const pane = document.getElementById('outputPane');
+      const out = document.getElementById('outputPane');
       loader.classList.remove('hidden');
 
       try {
@@ -841,17 +900,24 @@ UI_HTML = """<!DOCTYPE html>
             }),
           });
           const data = await res.json();
-          if (!res.ok) throw new Error(data.detail);
-          const hl = data.sentences.map(s => s.status === 'high' ? `<span class="hl-high" title="${s.reason} (${s.score}%)">${s.text}</span>` : s.status === 'moderate' ? `<span class="hl-moderate" title="${s.reason} (${s.score}%)">${s.text}</span>` : `<span>${s.text}</span>`).join(' ');
-          const srcs = data.sources.length ? data.sources.map(x => `<div class="flex justify-between p-2 rounded bg-slate-50 border border-slate-100 text-xs"><span class="truncate pr-2">${x.source}</span><strong class="text-red-600">${x.contribution_pct}%</strong></div>`).join('') : '<div class="text-xs text-slate-400">No external academic or repository matches found.</div>';
-          pane.innerHTML = `
-            <div class="grid grid-cols-3 gap-3 text-center">
-              <div class="p-3 rounded-xl bg-red-50 border border-red-100"><div class="text-2xl font-bold text-red-600">${data.similarity_score}%</div><div class="text-[11px] text-red-800">Similarity Index</div></div>
-              <div class="p-3 rounded-xl bg-slate-50 border border-slate-100"><div class="text-2xl font-bold text-slate-800">${data.flagged_words}</div><div class="text-[11px] text-slate-500">Matched Words</div></div>
-              <div class="p-3 rounded-xl bg-emerald-50 border border-emerald-100"><div class="text-2xl font-bold text-emerald-700">${data.engine_config.shingle_size}-gram</div><div class="text-[11px] text-emerald-800">Winnowing Span</div></div>
+          if (!res.ok) throw new Error(data.detail || 'Scan failed');
+          const sentsHtml = data.sentences.map(s => {
+            if (s.status === 'high') return `<span class="hl-high" title="${escapeHtml(s.reason)}">${escapeHtml(s.text)}</span>`;
+            if (s.status === 'moderate') return `<span class="hl-moderate" title="${escapeHtml(s.reason)}">${escapeHtml(s.text)}</span>`;
+            return escapeHtml(s.text);
+          }).join(' ');
+          const srcHtml = data.sources.map(src =>
+            `<div class="flex justify-between text-xs border-b border-slate-100 py-1"><span class="truncate pr-2">${escapeHtml(src.source)}</span><span class="font-semibold text-rose-600">${src.contribution_pct}%</span></div>`
+          ).join('') || '<div class="text-xs text-slate-400">No external overlaps matched.</div>';
+
+          out.innerHTML = `
+            <div class="grid grid-cols-3 gap-2 text-center">
+              <div class="bg-slate-50 p-3 rounded-lg border"><div class="text-[11px] text-slate-500">Similarity</div><div class="text-xl font-bold text-rose-600">${data.similarity_score}%</div></div>
+              <div class="bg-slate-50 p-3 rounded-lg border"><div class="text-[11px] text-slate-500">Flagged Words</div><div class="text-xl font-bold text-slate-800">${data.flagged_words}</div></div>
+              <div class="bg-slate-50 p-3 rounded-lg border"><div class="text-[11px] text-slate-500">Total Words</div><div class="text-xl font-bold text-slate-800">${data.total_words}</div></div>
             </div>
-            <div><div class="text-xs font-semibold uppercase text-slate-400 mb-1.5">Matched Sources</div><div class="space-y-1">${srcs}</div></div>
-            <div><div class="text-xs font-semibold uppercase text-slate-400 mb-1.5">Highlighted Diagnostics</div><div class="p-4 rounded-xl border border-slate-200 leading-relaxed">${hl}</div></div>`;
+            <div><h3 class="text-xs font-semibold text-slate-700 mb-1">Matched Sources</h3>${srcHtml}</div>
+            <div class="leading-relaxed text-xs bg-slate-50 p-3 rounded-lg border">${sentsHtml}</div>`;
         } else if (activeTool === 'ai') {
           const res = await fetch('/api/ai-detect', {
             method: 'POST',
@@ -859,16 +925,20 @@ UI_HTML = """<!DOCTYPE html>
             body: JSON.stringify({ text }),
           });
           const data = await res.json();
-          if (!res.ok) throw new Error(data.detail);
-          const hl = data.sentences.map(s => s.label === 'ai' ? `<span class="hl-ai" title="${s.reason} (${s.ai_probability}%)">${s.text}</span>` : s.label === 'mixed' ? `<span class="hl-mixed" title="${s.reason} (${s.ai_probability}%)">${s.text}</span>` : `<span>${s.text}</span>`).join(' ');
-          pane.innerHTML = `
-            <div class="grid grid-cols-3 gap-3 text-center">
-              <div class="p-3 rounded-xl bg-orange-50 border border-orange-100"><div class="text-2xl font-bold text-orange-600">${data.ai_score}%</div><div class="text-[11px] text-orange-800">AI Probability</div></div>
-              <div class="p-3 rounded-xl bg-slate-50 border border-slate-100"><div class="text-2xl font-bold text-slate-800">${data.burstiness}%</div><div class="text-[11px] text-slate-500">Burstiness</div></div>
-              <div class="p-3 rounded-xl bg-slate-50 border border-slate-100"><div class="text-2xl font-bold text-slate-800">${data.entropy_index}</div><div class="text-[11px] text-slate-500">Entropy Score</div></div>
+          if (!res.ok) throw new Error(data.detail || 'AI detection failed');
+          const sentsHtml = data.sentences.map(s => {
+            if (s.label === 'ai') return `<span class="hl-ai" title="${escapeHtml(s.reason)}">${escapeHtml(s.text)}</span>`;
+            if (s.label === 'mixed') return `<span class="hl-mixed" title="${escapeHtml(s.reason)}">${escapeHtml(s.text)}</span>`;
+            return escapeHtml(s.text);
+          }).join(' ');
+          out.innerHTML = `
+            <div class="grid grid-cols-3 gap-2 text-center">
+              <div class="bg-slate-50 p-3 rounded-lg border"><div class="text-[11px] text-slate-500">AI Signal</div><div class="text-xl font-bold text-orange-600">${data.ai_score}%</div></div>
+              <div class="bg-slate-50 p-3 rounded-lg border"><div class="text-[11px] text-slate-500">Burstiness</div><div class="text-xl font-bold text-emerald-600">${data.burstiness}</div></div>
+              <div class="bg-slate-50 p-3 rounded-lg border"><div class="text-[11px] text-slate-500">Entropy</div><div class="text-xl font-bold text-sky-600">${data.entropy_index}</div></div>
             </div>
-            <div><div class="text-xs font-semibold uppercase text-slate-400 mb-1.5">Sentence-Level AI Heatmap</div><div class="p-4 rounded-xl border border-slate-200 leading-relaxed">${hl}</div></div>`;
-        } else {
+            <div class="leading-relaxed text-xs bg-slate-50 p-3 rounded-lg border">${sentsHtml}</div>`;
+        } else if (activeTool === 'paraphraser' || activeTool === 'humanizer') {
           const mode = activeTool === 'humanizer' ? 'Humanize' : rewriteMode;
           const res = await fetch('/api/rewrite', {
             method: 'POST',
@@ -876,61 +946,24 @@ UI_HTML = """<!DOCTYPE html>
             body: JSON.stringify({ text, mode }),
           });
           const data = await res.json();
-          if (!res.ok) throw new Error(data.detail);
-          pane.innerHTML = `
-            <div class="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs">
-              <span>Engine: <strong>${data.provider}</strong></span>
-              <span>AI Score: <strong>${data.before_ai_score}%</strong> → <strong class="text-emerald-700">${data.after_ai_score}%</strong></span>
+          if (!res.ok) throw new Error(data.detail || 'Rewrite failed');
+          out.innerHTML = `
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span class="px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium">${escapeHtml(data.provider)}</span>
+              <span class="text-slate-500">AI Score: <b>${data.before_ai_score}%</b> → <b class="text-emerald-600">${data.after_ai_score}%</b></span>
             </div>
-            <div id="rewrittenOut" class="p-4 rounded-xl border border-slate-200 bg-slate-50/50 leading-relaxed whitespace-pre-wrap">${data.rewritten_text}</div>
-            <div class="flex justify-end">
-              <button onclick="document.getElementById('editorBox').value=document.getElementById('rewrittenOut').textContent; refreshCount();"
-                class="px-4 py-1.5 rounded-lg bg-slate-800 text-white text-xs font-medium hover:bg-slate-700">Apply to Editor</button>
+            <div id="rewrittenBox" class="p-4 bg-slate-50 border rounded-lg whitespace-pre-wrap text-sm leading-relaxed">${escapeHtml(data.rewritten_text)}</div>
+            <div class="flex gap-2">
+              <button onclick="navigator.clipboard.writeText(document.getElementById('rewrittenBox').textContent)" class="px-3 py-1.5 rounded-lg bg-slate-800 text-white text-xs">Copy Output</button>
+              <button onclick="document.getElementById('editorBox').value=document.getElementById('rewrittenBox').textContent; refreshCount();" class="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs">Replace in Editor</button>
             </div>`;
         }
       } catch (err) {
-        pane.innerHTML = `<div class="p-4 rounded-lg bg-red-50 text-red-700 text-xs">${err.message}</div>`;
-      } finally { loader.classList.add('hidden'); }
+        out.innerHTML = `<div class="text-rose-600 text-xs p-3 bg-rose-50 border border-rose-200 rounded-lg">Error: ${escapeHtml(err.message)}</div>`;
+      } finally {
+        loader.classList.add('hidden');
+      }
     }
-
-    function showTrainerPanel() {
-      document.getElementById('outputPane').innerHTML = `
-        <div class="p-4 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-3 text-xs">
-          <p class="text-slate-700 leading-relaxed">Upload your <strong>Turnitin Similarity Report (.pdf)</strong>. PushpCheck extracts highlighted spans, diagnoses why Turnitin flagged them, and calibrates its Winnowing span automatically.</p>
-          <input type="number" id="tScore" placeholder="Optional: Turnitin % on report (e.g., 5 or 15)" class="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white" />
-          <input type="file" id="tPdf" accept=".pdf" class="w-full" />
-          <button onclick="trainTurnitin()" class="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">Train &amp; Calibrate Engine</button>
-        </div>
-        <div id="trainOut"></div>`;
-    }
-
-    async function trainTurnitin() {
-      const inp = document.getElementById('tPdf');
-      if (!inp.files.length) return alert('Choose a Turnitin PDF report first.');
-      const fd = new FormData();
-      fd.append('file', inp.files[0]);
-      const sc = document.getElementById('tScore').value;
-      if (sc) fd.append('target_similarity', sc);
-      document.getElementById('loader').classList.remove('hidden');
-      try {
-        const res = await fetch('/api/train-turnitin', { method: 'POST', body: fd });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail);
-        syncBadge();
-        const rows = Object.entries(data.strategy_diagnosis).map(([k, v]) => `<li class="flex justify-between"><span>${k}</span><strong>${v}</strong></li>`).join('');
-        document.getElementById('trainOut').innerHTML = `
-          <div class="p-4 rounded-xl border border-slate-200 bg-white space-y-1.5 text-xs">
-            <div class="font-bold text-emerald-700">Turnitin Calibration Updated!</div>
-            <div>Report Similarity: <strong>${data.detected_turnitin_similarity ?? 'Auto'}%</strong></div>
-            <div>Highlights Learned: <strong>${data.extracted_highlights_count}</strong></div>
-            <div>Calibrated Span: <strong>${data.updated_config.shingle_size}-gram Winnowing</strong></div>
-            <ul class="pt-2 border-t border-slate-100 space-y-1">${rows}</ul>
-          </div>`;
-      } catch (err) { alert(err.message); }
-      finally { document.getElementById('loader').classList.add('hidden'); }
-    }
-
-    syncBadge();
   </script>
 </body>
 </html>
@@ -938,75 +971,5 @@ UI_HTML = """<!DOCTYPE html>
 
 
 @app.get("/", response_class=HTMLResponse)
-async def root():
+async def home():
     return HTMLResponse(content=UI_HTML)
-import os
-import json
-import fitz  # PyMuPDF for reading Turnitin PDF reports
-import httpx
-from fastapi import UploadFile, File
-
-ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
-PATTERN_DB = "turnitin_learned_patterns.json"
-
-def load_learned_patterns():
-    if os.path.exists(PATTERN_DB):
-        with open(PATTERN_DB, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {"banned_phrases": ["moreover", "furthermore", "despite these risks", "in conclusion"], "reports_analyzed": 0}
-
-@app.post("/api/report/learn-turnitin")
-async def learn_from_turnitin_pdf(file: UploadFile = File(...)):
-    pdf_bytes = await file.read()
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    full_text = "\n".join(page.get_text("text") for page in doc)
-    doc.close()
-
-    # Highlighted/AI patterns aur repeated academic openers extract karne ke liye LLM use karein
-    sys_prompt = (
-        "Analyze this Turnitin AI/Similarity report text. Return a JSON list of 10-15 exact recurring "
-        "academic phrases, transitions, or sentence-ending -ing patterns that appear heavily in the flagged prose. "
-        "Format: {\"phrases\": [\"...\", \"...\"]}"
-    )
-    analysis_raw = await call_llm(sys_prompt, full_text[:6000])
-
-    data = load_learned_patterns()
-    data["reports_analyzed"] += 1
-    try:
-        new_phrases = json.loads(analysis_raw).get("phrases", [])
-        merged = list(dict.fromkeys(data["banned_phrases"] + [p.lower().strip() for p in new_phrases if p.strip()]))
-        data["banned_phrases"] = merged[:80]  # Top 80 learned patterns
-    except Exception:
-        pass
-
-    with open(PATTERN_DB, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-
-    return {
-        "status": "Report learned successfully",
-        "reports_analyzed": data["reports_analyzed"],
-        "total_avoid_patterns": len(data["banned_phrases"]),
-    }
-
-# Optional: Claude API caller (agar ANTHROPIC_API_KEY set ho)
-async def call_claude(system_prompt: str, user_prompt: str, temperature: float = 0.85) -> str:
-    if not ANTHROPIC_API_KEY:
-        return ""
-    url = "https://api.anthropic.com/v1/messages"
-    headers = {
-        "x-api-key": ANTHROPIC_API_KEY,
-        "anthropic-version": "2023-06-01",
-        "content-type": "application/json",
-    }
-    payload = {
-        "model": "claude-3-5-sonnet-20241022",
-        "max_tokens": 2048,
-        "temperature": temperature,
-        "system": system_prompt,
-        "messages": [{"role": "user", "content": user_prompt}],
-    }
-    async with httpx.AsyncClient(timeout=45.0) as client:
-        r = await client.post(url, headers=headers, json=payload)
-        if r.status_code == 200:
-            return r.json()["content"][0]["text"]
-    return ""

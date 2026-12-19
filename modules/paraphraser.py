@@ -161,6 +161,7 @@ def restore_tokens(text: str, placeholders: Dict[str, str]) -> str:
     return text
 
 async def call_free_llm(system_prompt: str, user_prompt: str, temperature: float) -> tuple[str, str]:
+    errors = []
     async with httpx.AsyncClient(timeout=40.0) as client:
         if GEMINI_API_KEY:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
@@ -173,8 +174,11 @@ async def call_free_llm(system_prompt: str, user_prompt: str, temperature: float
                 r = await client.post(url, json=payload)
                 if r.status_code == 200:
                     return r.json()["candidates"][0]["content"]["parts"][0]["text"].strip(), "Gemini 2.5 Flash"
-            except Exception:
-                pass
+                errors.append(f"Gemini {r.status_code}: {r.text[:150]}")
+            except Exception as e:
+                errors.append(f"Gemini err: {str(e)[:120]}")
+        else:
+            errors.append("GEMINI_API_KEY not loaded")
 
         if GROQ_API_KEY:
             url = "https://api.groq.com/openai/v1/chat/completions"
@@ -192,11 +196,13 @@ async def call_free_llm(system_prompt: str, user_prompt: str, temperature: float
                 r = await client.post(url, headers=headers, json=payload)
                 if r.status_code == 200:
                     return r.json()["choices"][0]["message"]["content"].strip(), "Groq Llama 3.3 70B"
-            except Exception:
-                pass
+                errors.append(f"Groq {r.status_code}: {r.text[:150]}")
+            except Exception as e:
+                errors.append(f"Groq err: {str(e)[:120]}")
+        else:
+            errors.append("GROQ_API_KEY not loaded")
 
-    raise HTTPException(status_code=503, detail="GEMINI_API_KEY ya GROQ_API_KEY missing/rate-limited hai.")
-
+    raise HTTPException(status_code=503, detail=" | ".join(errors))
 @router.post("/run")
 async def run_paraphrase(req: ParaphraseReq):
     raw_text = req.text.strip()

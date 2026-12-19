@@ -707,12 +707,40 @@ UI_HTML = """<!DOCTYPE html>
             <span id="wordCount" class="text-xs text-slate-400 ml-1">0 words</span>
           </div>
 
-          <div id="modeBar" class="hidden flex items-center gap-1 text-xs">
-            <button onclick="selectMode('Standard', this)" class="m-pill px-2.5 py-1 rounded-full bg-emerald-600 text-white font-medium">Standard</button>
-            <button onclick="selectMode('Academic', this)" class="m-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">Academic</button>
-            <button onclick="selectMode('Fluency', this)" class="m-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">Fluency</button>
-            <button onclick="selectMode('Shorten', this)" class="m-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">Shorten</button>
-          </div>
+<div id="modeBar" class="hidden flex flex-wrap items-center gap-1.5 text-xs">
+  <button onclick="selectMode('standard', this)" class="m-pill px-2.5 py-1 rounded-full bg-emerald-600 text-white font-medium">Standard</button>
+  <button onclick="selectMode('fluency', this)" class="m-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">Fluency</button>
+  <button onclick="selectMode('humanize', this)" class="m-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">Humanize</button>
+  <button onclick="selectMode('formal', this)" class="m-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">Formal</button>
+  <button onclick="selectMode('academic', this)" class="m-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">Academic</button>
+  <button onclick="selectMode('shorten', this)" class="m-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">Shorten</button>
+  <button onclick="selectMode('my_style', this)" class="m-pill px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-medium">✍️ My Style</button>
+  <div class="flex items-center gap-1.5 ml-2 border-l pl-2 border-slate-200">
+    <span class="text-slate-500">Synonyms:</span>
+    <select id="synonymLevel" class="border border-slate-200 rounded px-1.5 py-0.5 text-xs bg-white">
+      <option value="low">Low</option>
+      <option value="medium" selected>Medium</option>
+      <option value="high">High</option>
+    </select>
+  </div>
+</div>
+
+<!-- User Style Training Box (sirf My Style / Humanize ke liye) -->
+<div id="styleTrainerBox" class="hidden px-4 py-2.5 bg-indigo-50/60 border-b border-indigo-100 space-y-2">
+  <div class="flex items-center justify-between">
+    <span class="text-xs font-semibold text-indigo-800">Train with Your Own Words / Sentences (Style DNA)</span>
+    <span id="styleStatus" class="text-[11px] text-indigo-600">Not trained yet</span>
+  </div>
+  <textarea id="userStyleInput" rows="2" placeholder="Apne khud ke likhe hue 2-3 English sentences yahan paste karein..."
+    class="w-full p-2 text-xs border border-indigo-200 rounded-lg bg-white focus:outline-none focus:border-indigo-400"></textarea>
+  <div class="flex items-center justify-between gap-2">
+    <input id="freezeWordsInput" type="text" placeholder="Lock words (comma separated): e.g. Geobacter, COD, pH"
+      class="flex-1 px-2 py-1 text-xs border border-indigo-200 rounded bg-white" />
+    <button onclick="saveMyStyle()" class="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium">
+      Save My Style
+    </button>
+  </div>
+</div>
 
           <div id="plagFilters" class="flex items-center gap-3 text-xs text-slate-600">
             <label class="flex items-center gap-1 cursor-pointer"><input type="checkbox" id="optBib" checked class="accent-emerald-600" /> Exclude Bibliography</label>
@@ -751,7 +779,34 @@ UI_HTML = """<!DOCTYPE html>
   <script>
     let activeTool = 'plagiarism';
     let rewriteMode = 'Standard';
+     async function saveMyStyle() {
+  const sample = document.getElementById('userStyleInput').value.trim();
+  const status = document.getElementById('styleStatus');
+  if (!sample) return alert('Apne 1-2 English sentences pehle likhein.');
+  status.textContent = 'Saving...';
+  const res = await fetch('/api/paraphrase/train-style', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sample_text: sample })
+  });
+  const data = await res.json();
+  if (res.ok) {
+    status.textContent = `✅ Saved! Avg len: ${data.style_dna.avg_sentence_len} words`;
+  } else {
+    status.textContent = '❌ ' + (data.detail || 'Error');
+  }
+}
 
+function selectMode(mode, el) {
+  rewriteMode = mode;
+  document.querySelectorAll('.m-pill').forEach(b => {
+    b.className = 'm-pill px-2.5 py-1 rounded-full bg-slate-100 text-slate-600';
+  });
+  el.className = mode === 'my_style'
+    ? 'm-pill px-2.5 py-1 rounded-full bg-indigo-600 text-white font-medium'
+    : 'm-pill px-2.5 py-1 rounded-full bg-emerald-600 text-white font-medium';
+  document.getElementById('styleTrainerBox').classList.toggle('hidden', mode !== 'my_style' && mode !== 'humanize');
+} 
     function escapeHtml(str) {
       return String(str || '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
     }
@@ -941,7 +996,35 @@ UI_HTML = """<!DOCTYPE html>
             </div>
             <div class="leading-relaxed text-xs bg-slate-50 p-3 rounded-lg border">${sentsHtml}</div>`;
         } else if (activeTool === 'paraphraser' || activeTool === 'humanizer') {
-          const mode = activeTool === 'humanizer' ? 'Humanize' : rewriteMode;
+          const mode = activeTool === 'humanizer' ? 'humanize' : rewriteMode;
+const freezeRaw = document.getElementById('freezeWordsInput')?.value || '';
+const freezeWords = freezeRaw.split(',').map(s => s.trim()).filter(Boolean);
+const synLevel = document.getElementById('synonymLevel')?.value || 'medium';
+const customStyle = document.getElementById('userStyleInput')?.value || '';
+
+const res = await fetch('/api/paraphrase/run', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    text,
+    mode,
+    synonym_level: synLevel,
+    freeze_words: freezeWords,
+    custom_style_text: customStyle
+  }),
+});
+const data = await res.json();
+if (!res.ok) throw new Error(data.detail || 'Paraphrase failed');
+out.innerHTML = `
+  <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+    <span class="px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium">${escapeHtml(data.provider)}</span>
+    <span class="text-slate-500">Changed: <b class="text-emerald-600">${data.change_percent}%</b> ${data.style_applied ? '• ✅ Style Applied' : ''}</span>
+  </div>
+  <div id="rewrittenBox" class="p-4 bg-slate-50 border rounded-lg whitespace-pre-wrap text-sm leading-relaxed">${escapeHtml(data.paraphrased_text)}</div>
+  <div class="flex gap-2">
+    <button onclick="navigator.clipboard.writeText(document.getElementById('rewrittenBox').textContent)" class="px-3 py-1.5 rounded-lg bg-slate-800 text-white text-xs">Copy Output</button>
+    <button onclick="document.getElementById('editorBox').value=document.getElementById('rewrittenBox').textContent; refreshCount();" class="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs">Replace in Editor</button>
+  </div>`;
           const res = await fetch('/api/rewrite', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
